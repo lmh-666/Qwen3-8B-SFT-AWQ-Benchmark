@@ -1,0 +1,10 @@
+{"messages": [{"role": "user", "content": "什么是大语言模型推理中的 KV Cache？"}, {"role": "assistant", "content": "KV Cache 保存历史 token 在注意力层中产生的 Key 和 Value 张量，避免生成新 token 时重复计算历史内容，从而降低解码计算量，但会额外占用显存。"}]}
+{"messages": [{"role": "user", "content": "LoRA 为什么能降低大模型微调的显存需求？"}, {"role": "assistant", "content": "LoRA 冻结原模型参数，只训练插入线性层中的低秩矩阵，因此需要保存的梯度和优化器状态大幅减少，使单卡微调大模型成为可能。"}]}
+{"messages": [{"role": "user", "content": "AWQ 量化的主要作用是什么？"}, {"role": "assistant", "content": "AWQ 将模型的大部分权重压缩到低比特表示，并保护对输出更重要的权重通道，从而降低模型大小和推理显存，同时尽量控制精度损失。"}]}
+{"messages": [{"role": "user", "content": "TTFT 指标表示什么？"}, {"role": "assistant", "content": "TTFT 是 Time To First Token，即从请求到达推理服务到返回第一个输出 token 的时间，主要反映请求调度、预填充和服务启动延迟。"}]}
+{"messages": [{"role": "user", "content": "TPOT 指标表示什么？"}, {"role": "assistant", "content": "TPOT 是 Time Per Output Token，即解码阶段平均生成一个输出 token 所需的时间，可用于衡量用户感受到的连续生成速度。"}]}
+{"messages": [{"role": "user", "content": "什么是 PagedAttention？"}, {"role": "assistant", "content": "PagedAttention 使用类似操作系统分页的方式管理 KV Cache，将非连续显存块组织成逻辑连续空间，以减少显存碎片并提高并发请求处理能力。"}]}
+{"messages": [{"role": "user", "content": "INT4 量化一定能提高推理速度吗？"}, {"role": "assistant", "content": "不一定。INT4 通常能降低模型大小和显存占用，但实际速度还取决于GPU架构、量化内核、批量大小、上下文长度和服务框架。"}]}
+{"messages": [{"role": "user", "content": "什么是连续批处理？"}, {"role": "assistant", "content": "连续批处理允许推理服务动态加入新请求，并及时移除已经完成的请求，不必等待固定批次全部结束，因此能提高GPU利用率和系统吞吐量。"}]}
+{"messages": [{"role": "user", "content": "为什么模型量化后还需要做精度评估？"}, {"role": "assistant", "content": "量化会引入权重表示误差，可能影响困惑度、任务准确率和生成质量，因此需要在固定评测集上比较量化前后的质量变化。"}]}
+{"messages": [{"role": "user", "content": "大模型推理发生 OOM 时可以如何排查？"}, {"role": "assistant", "content": "可以检查模型权重、KV Cache、批量大小、最大上下文长度和GPU显存利用率，并尝试缩短序列、降低并发、使用量化或调整显存分配参数。"}]}

@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Logs
+*.log
+
+# Large models / checkpoints
+models/
+quantize/merged*/
+quantize/awq*/
+quantize/int8*/
+train/output*/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Keep result summaries
+!result/*.md
+!result/*.txt
+
+# System
+.DS_Store
