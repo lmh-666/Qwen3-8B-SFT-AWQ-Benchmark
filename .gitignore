@@ -1,25 +1,44 @@
 # Python
 __pycache__/
+**pycache**/
 *.pyc
 .ipynb_checkpoints/
 
-# Logs
+# Raw logs
 *.log
 
-# Large models / checkpoints
+# Model weights / checkpoints
 models/
+train/output*/
+train/smoke_output*/
+train/*output*/
 quantize/merged*/
 quantize/awq*/
+quantize/awq-int4*/
 quantize/int8*/
-train/output*/
 *.safetensors
 *.bin
 *.pt
 *.pth
+*.onnx
+*.gguf
 
-# Keep result summaries
-!result/*.md
-!result/*.txt
+# Cache / temp
+.cache/
+cache/
+tmp/
+wandb/
+runs/
+
+# Keep lightweight result artifacts
+!result/
+!result/**
+!result/**/*.md
+!result/**/*.txt
+!result/**/*.csv
+!result/**/*.json
+!result/**/*.png
+!result/**/*.jpg
 
 # System
 .DS_Store
