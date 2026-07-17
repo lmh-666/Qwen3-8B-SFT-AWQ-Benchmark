@@ -1,44 +1,43 @@
-# Python
-__pycache__/
-**pycache**/
-*.pyc
-.ipynb_checkpoints/
-
-# Raw logs
-*.log
-
-# Model weights / checkpoints
-models/
-train/output*/
-train/smoke_output*/
-train/*output*/
-quantize/merged*/
-quantize/awq*/
-quantize/awq-int4*/
-quantize/int8*/
+# Model weights
 *.safetensors
 *.bin
 *.pt
 *.pth
-*.onnx
-*.gguf
+quantize/merged/
+quantize/awq-int4/
+quantize/formal-merged/
+quantize/formal-awq-int4/
 
-# Cache / temp
+# Training checkpoints
+train/**/checkpoint-*/
+train/**/runs/
+
+# Datasets
+data/raw/
+data/processed/*.jsonl
+data/processed/*.arrow
+data/processed/*.json
+
+# Cache and environments
 .cache/
-cache/
-tmp/
-wandb/
-runs/
+conda-envs/
+__pycache__/
+*.pyc
 
-# Keep lightweight result artifacts
-!result/
-!result/**
-!result/**/*.md
-!result/**/*.txt
-!result/**/*.csv
-!result/**/*.json
-!result/**/*.png
-!result/**/*.jpg
+# Logs and temporary files
+*.log
+*.tmp
+*.csv
 
-# System
+# IDE and system files
+.idea/
+.vscode/
 .DS_Store
+
+# Local backups and notebook cache
+.ipynb_checkpoints/
+README.previous.md
+archive/
+
+# Training outputs and adapters
+train/
