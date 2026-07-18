@@ -47,3 +47,4 @@ artifacts/
 result/formal/eval/
 result/formal/inference/
 result/formal/adapter-checksums.sha256
+README.before-formal-update.md
