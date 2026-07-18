@@ -41,3 +41,9 @@ archive/
 
 # Training outputs and adapters
 train/
+
+# Local formal artifacts and raw evaluation outputs
+artifacts/
+result/formal/eval/
+result/formal/inference/
+result/formal/adapter-checksums.sha256
