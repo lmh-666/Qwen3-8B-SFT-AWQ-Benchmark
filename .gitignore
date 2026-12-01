@@ -1,50 +1,13 @@
-# Model weights
 *.safetensors
 *.bin
 *.pt
 *.pth
-quantize/merged/
-quantize/awq-int4/
-quantize/formal-merged/
-quantize/formal-awq-int4/
-
-# Training checkpoints
-train/**/checkpoint-*/
-train/**/runs/
-
-# Datasets
-data/raw/
-data/processed/*.jsonl
-data/processed/*.arrow
-data/processed/*.json
-
-# Cache and environments
-.cache/
-conda-envs/
+*.onnx
+*.gguf
+lora_adapter/
+p3_eval_logs/
 __pycache__/
 *.pyc
-
-# Logs and temporary files
-*.log
-*.tmp
-*.csv
-
-# IDE and system files
-.idea/
-.vscode/
-.DS_Store
-
-# Local backups and notebook cache
+.cache/
+.tmp/
 .ipynb_checkpoints/
-README.previous.md
-archive/
-
-# Training outputs and adapters
-train/
-
-# Local formal artifacts and raw evaluation outputs
-artifacts/
-result/formal/eval/
-result/formal/inference/
-result/formal/adapter-checksums.sha256
-README.before-formal-update.md

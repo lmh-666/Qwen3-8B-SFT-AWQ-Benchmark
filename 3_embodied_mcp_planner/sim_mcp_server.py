@@ -3,10 +3,12 @@ import sys
 import json
 import math
 import contextlib
-from typing import List, Dict, Any
 import numpy as np
+import pybullet as p
+import pybullet_data
+from pydantic import BaseModel, Field
+from mcp.server.fastmcp import FastMCP
 
-# 关键工程细节：重定向 PyBullet 初始化时的 C++ stdout 日志，防止破坏 MCP stdio JSON-RPC 协议帧
 @contextlib.contextmanager
 def suppress_stdout():
     with open(os.devnull, "w") as devnull:
@@ -17,310 +19,370 @@ def suppress_stdout():
         finally:
             sys.stdout = old_stdout
 
-with suppress_stdout():
-    import pybullet as p
-    import pybullet_data
 
-import imageio
-from mcp.server.fastmcp import FastMCP
-
-mcp = FastMCP("PyBullet-Embodied-Sim-Server")
+mcp = FastMCP("Embodied-Sim-Server-V2")
 
 
-class PhysicsSimEngine:
+class EmbodiedSimEnv:
     def __init__(self):
         with suppress_stdout():
             self.client = p.connect(p.DIRECT)
-            p.setAdditionalSearchPath(pybullet_data.getDataPath())
-            self.reset_scene(seed=42, difficulty="medium")
+        p.setAdditionalSearchPath(pybullet_data.getDataPath())
+        self.robot_id = None
+        self.cube_id = None
+        self.tray_id = None
+        self.obstacles = []
+        self.grasped = False
+        self.constraint_id = None
+        self.difficulty = "medium"
+        self.enable_noise = True
+        self.dynamic_intruder = False
+        self.intruder_spawned = False
+        self.rng = np.random.default_rng(42)
+        self.frames = []
+        self.record_video = False
+        self.episode_stats = {"collisions_prevented": 0, "estops_triggered": 0}
 
-    def reset_scene(self, seed: int = 42, difficulty: str = "medium") -> Dict[str, Any]:
-        rng = np.random.default_rng(seed)
+    def reset(
+        self,
+        seed: int = 42,
+        difficulty: str = "medium",
+        enable_noise: bool = True,
+        dynamic_intruder: bool = False,
+        record: bool = False,
+    ):
+        self.rng = np.random.default_rng(seed)
+        self.difficulty = difficulty
+        self.enable_noise = enable_noise
+        self.dynamic_intruder = dynamic_intruder
+        self.intruder_spawned = False
+        self.grasped = False
+        self.constraint_id = None
+        self.obstacles = []
+        self.frames = []
+        self.record_video = record
+        self.episode_stats = {"collisions_prevented": 0, "estops_triggered": 0}
+
         with suppress_stdout():
             p.resetSimulation()
             p.setGravity(0, 0, -9.81)
             p.loadURDF("plane.urdf")
-            p.loadURDF("table/table.urdf", basePosition=[0.5, 0.0, -0.625])
-            self.robot_id = p.loadURDF("kuka_iiwa/model.urdf", basePosition=[0.0, 0.0, 0.0], useFixedBase=True)
+            self.robot_id = p.loadURDF("kuka_iiwa/model.urdf", [0, 0, 0], useFixedBase=True)
 
-        self.ee_link_index = 6
-        self.num_joints = 7
-        self.joint_limits = []
-        for i in range(self.num_joints):
-            info = p.getJointInfo(self.robot_id, i)
-            self.joint_limits.append((info[8], info[9]))  # (lower, upper)
+            init_joints = [0.0, 0.3, 0.0, -1.2, 0.0, 1.0, 0.0]
+            for j in range(7):
+                p.resetJointState(self.robot_id, j, init_joints[j])
 
-        rest_poses = [0.0, 0.3, 0.0, -1.2, 0.0, 1.0, 0.0]
-        for i in range(self.num_joints):
-            p.resetJointState(self.robot_id, i, rest_poses[i])
+            cube_x = float(self.rng.uniform(0.45, 0.58))
+            cube_y = float(self.rng.uniform(-0.26, -0.16))
+            tray_x = float(self.rng.uniform(0.45, 0.58))
+            tray_y = float(self.rng.uniform(0.18, 0.28))
 
-        self.objects: Dict[str, int] = {}
-        self.obstacles: List[str] = []
-        self.attached_obj: int | None = None
-        self.attached_name: str | None = None
-        self.frames: List[np.ndarray] = []
+            cube_col = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.02, 0.02, 0.02])
+            cube_vis = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.02, 0.02, 0.02], rgbaColor=[0.9, 0.2, 0.2, 1.0])
+            self.cube_id = p.createMultiBody(0.1, cube_col, cube_vis, [cube_x, cube_y, 0.02])
 
-        # 随机化目标物与托盘坐标
-        target_x = round(float(rng.uniform(0.50, 0.62)), 3)
-        target_y = round(float(rng.uniform(-0.28, -0.18)), 3)
-        tray_x = round(float(rng.uniform(0.45, 0.58)), 3)
-        tray_y = round(float(rng.uniform(0.18, 0.28)), 3)
+            tray_col = p.createCollisionShape(p.GEOM_BOX, halfExtents=[0.06, 0.06, 0.005])
+            tray_vis = p.createVisualShape(p.GEOM_BOX, halfExtents=[0.06, 0.06, 0.005], rgbaColor=[0.2, 0.7, 0.3, 1.0])
+            self.tray_id = p.createMultiBody(0, tray_col, tray_vis, [tray_x, tray_y, 0.005])
 
-        self.objects["red_target_cube"] = self._spawn_box([target_x, target_y, 0.03], [0.03, 0.03, 0.03], [0.9, 0.1, 0.1, 1.0])
-        self.objects["green_tray"] = self._spawn_box([tray_x, tray_y, 0.01], [0.08, 0.08, 0.01], [0.1, 0.8, 0.2, 1.0])
+            mid_x = (cube_x + tray_x) / 2.0
+            mid_y = (cube_y + tray_y) / 2.0
 
-        # 在起点与终点的连线路径上动态生成高墙障碍物
-        mid_x = round((target_x + tray_x) / 2.0 + float(rng.uniform(-0.02, 0.02)), 3)
-        mid_y = round((target_y + tray_y) / 2.0 + float(rng.uniform(-0.02, 0.02)), 3)
-        obs_half_z = 0.06
-        self.objects["blue_obstacle_wall"] = self._spawn_box(
-            [mid_x, mid_y, obs_half_z], [0.025, 0.075, obs_half_z], [0.1, 0.3, 0.9, 1.0]
+            if difficulty in ["medium", "hard"]:
+                self._add_box("central_wall", [mid_x, mid_y, 0.06], [0.025, 0.08, 0.06], [0.2, 0.4, 0.8, 0.85])
+            if difficulty == "hard":
+                obs2_x = float(self.rng.uniform(0.38, 0.62))
+                obs2_y = float(mid_y + self.rng.uniform(0.08, 0.13))
+                self._add_box("side_pillar", [obs2_x, obs2_y, 0.055], [0.025, 0.025, 0.055], [0.8, 0.5, 0.1, 0.85])
+            elif difficulty == "overhang":
+                self._add_box("overhead_beam", [mid_x, mid_y, 0.25], [0.14, 0.08, 0.02], [0.7, 0.15, 0.6, 0.85])
+                self._add_box("low_curb", [mid_x + 0.02, mid_y + 0.02, 0.02], [0.02, 0.05, 0.02], [0.2, 0.4, 0.8, 0.85])
+
+            for _ in range(30):
+                p.stepSimulation()
+            self._capture_frame()
+
+        return self.get_observation()
+
+    def _add_box(self, name: str, pos: list, half_extents: list, rgba: list):
+        col = p.createCollisionShape(p.GEOM_BOX, halfExtents=half_extents)
+        vis = p.createVisualShape(p.GEOM_BOX, halfExtents=half_extents, rgbaColor=rgba)
+        body_id = p.createMultiBody(0, col, vis, pos)
+        self.obstacles.append({"id": body_id, "name": name, "pos": pos, "half_extents": half_extents})
+
+    def _capture_frame(self):
+        if not self.record_video:
+            return
+        view_mat = p.computeViewMatrixFromYawPitchRoll([0.48, 0.0, 0.12], 1.15, 48, -32, 0, 2)
+        proj_mat = p.computeProjectionMatrixFOV(55, 1.33, 0.1, 3.0)
+        _, _, rgb, _, _ = p.getCameraImage(480, 360, view_mat, proj_mat, renderer=p.ER_TINY_RENDERER)
+        frame = np.reshape(rgb, (360, 480, 4))[:, :, :3].astype(np.uint8)
+        self.frames.append(frame)
+
+    def get_ee_pos(self) -> list:
+        state = p.getLinkState(self.robot_id, 6)
+        return [round(float(v), 4) for v in state[4]]
+
+    def get_observation(self) -> dict:
+        ee_pos = self.get_ee_pos()
+        true_cube, _ = p.getBasePositionAndOrientation(self.cube_id)
+        true_tray, _ = p.getBasePositionAndOrientation(self.tray_id)
+
+        dist_to_cube = math.dist(ee_pos, true_cube)
+        if self.enable_noise and not self.grasped:
+            sigma = 0.015 if dist_to_cube > 0.12 else 0.002
+            noise = self.rng.normal(0.0, sigma, size=3)
+            obs_cube = [round(float(true_cube[i] + noise[i]), 4) for i in range(3)]
+            obs_cube[2] = max(0.02, obs_cube[2])
+            sensor_mode = "far_noisy_rgb_d" if dist_to_cube > 0.12 else "close_visual_servo_calibrated"
+        else:
+            obs_cube = [round(float(v), 4) for v in true_cube]
+            sensor_mode = "grasped_proprioception" if self.grasped else "ground_truth"
+
+        obs_obstacles = []
+        for obs in self.obstacles:
+            p_obs, _ = p.getBasePositionAndOrientation(obs["id"])
+            he = obs["half_extents"]
+            obs_obstacles.append({
+                "name": obs["name"],
+                "center": [round(float(v), 4) for v in p_obs],
+                "bounds_xyz": {
+                    "x": [round(p_obs[0] - he[0], 3), round(p_obs[0] + he[0], 3)],
+                    "y": [round(p_obs[1] - he[1], 3), round(p_obs[1] + he[1], 3)],
+                    "z": [round(p_obs[2] - he[2], 3), round(p_obs[2] + he[2], 3)],
+                },
+            })
+
+        return {
+            "difficulty": self.difficulty,
+            "end_effector_pos": ee_pos,
+            "target_cube_pos": obs_cube,
+            "dist_to_cube_m": round(dist_to_cube, 4),
+            "sensor_precision_mode": sensor_mode,
+            "target_tray_pos": [round(float(v), 4) for v in true_tray],
+            "is_grasped": self.grasped,
+            "obstacles": obs_obstacles,
+            "task_completed": self._check_success(),
+        }
+
+    def _check_success(self) -> bool:
+        if self.grasped:
+            return False
+        cube_pos, _ = p.getBasePositionAndOrientation(self.cube_id)
+        tray_pos, _ = p.getBasePositionAndOrientation(self.tray_id)
+        xy_dist = math.hypot(cube_pos[0] - tray_pos[0], cube_pos[1] - tray_pos[1])
+        return xy_dist < 0.075 and cube_pos[2] < 0.105
+
+    def _diagnose_3d_clearance(self, margin: float = 0.016) -> tuple[bool, str]:
+        for obs in self.obstacles:
+            obs_id = obs["id"]
+            obs_name = obs["name"]
+            obs_pos, _ = p.getBasePositionAndOrientation(obs_id)
+            he = obs["half_extents"]
+
+            pts_arm = p.getClosestPoints(self.robot_id, obs_id, distance=margin)
+            for pt in pts_arm:
+                if pt[3] < 6:
+                    continue
+                dist = pt[8]
+                if dist < margin:
+                    return False, self._format_escape_advice(obs_name, obs_pos, he, pt[5], dist)
+
+            if self.grasped:
+                pts_cube = p.getClosestPoints(self.cube_id, obs_id, distance=margin)
+                for pt in pts_cube:
+                    dist = pt[8]
+                    if dist < margin:
+                        return False, self._format_escape_advice(obs_name, obs_pos, he, pt[5], dist)
+
+        return True, "OK"
+
+    def _format_escape_advice(self, name: str, obs_pos: tuple, he: list, pt_pos: tuple, dist: float) -> str:
+        top_z = round(obs_pos[2] + he[2], 3)
+        bot_z = round(obs_pos[2] - he[2], 3)
+        min_x = round(obs_pos[0] - he[0], 3)
+        max_x = round(obs_pos[0] + he[0], 3)
+        safe_x = 0.39
+
+        if "overhead" in name or "low_curb" in name:
+            return (
+                f"限高门框({name}, 横梁下沿Z={bot_z}m, 地坎X范围=[{min_x}, {max_x}])干涉！严禁斜向切角或抬高Z>0.15m。"
+                f"请严格按两步正交穿行：第一步保持当前Y不变，移至通道入口(X={safe_x}m, Z=0.15m)；"
+                f"第二步保持X={safe_x}m和Z=0.15m不变，仅将Y移动到目标托盘的Y坐标穿过门框，最后再对齐托盘X/Y下降释放。"
+            )
+        return (
+            f"与障碍物({name}, 顶面Z={top_z}m)发生干涉(净空仅{round(dist*1000, 1)}mm)。"
+            f"请分两步正交越障：第一步保持当前X、Y不变，原地垂直抬升至Z={round(top_z + 0.12, 3)}m；"
+            f"第二步保持Z={round(top_z + 0.12, 3)}m不变水平移动到目标托盘上方，最后再垂直下降释放。"
         )
-        self.obstacles.append("blue_obstacle_wall")
 
-        if difficulty == "hard":
-            # 额外增加第二道侧向干扰障碍物
-            obs2_x = round(float(rng.uniform(0.35, 0.45)), 3)
-            obs2_y = round(float(rng.uniform(-0.15, 0.15)), 3)
-            self.objects["yellow_pillar"] = self._spawn_box([obs2_x, obs2_y, 0.05], [0.025, 0.025, 0.05], [0.9, 0.8, 0.1, 1.0])
-            self.obstacles.append("yellow_pillar")
-
-        self.capture_frame()
-        return {"status": "reset_ok", "seed": seed, "difficulty": difficulty}
-
-    def _spawn_box(self, pos, half_extents, color) -> int:
-        col_id = p.createCollisionShape(p.GEOM_BOX, halfExtents=half_extents)
-        vis_id = p.createVisualShape(p.GEOM_BOX, halfExtents=half_extents, rgbaColor=color)
-        return p.createMultiBody(baseMass=0.2, baseCollisionShapeIndex=col_id, baseVisualShapeIndex=vis_id, basePosition=pos)
-
-    def get_ee_pos(self) -> List[float]:
-        state = p.getLinkState(self.robot_id, self.ee_link_index)
-        return [round(float(x), 3) for x in state[4]]
-
-    def validate_trajectory_physics(self, target_pos: List[float], safety_margin: float = 0.018) -> Dict[str, Any]:
-        """
-        基于真实 PyBullet 逆运动学限位 + 物理引擎快照虚拟推演 (Virtual Rollout) + getClosestPoints 网格级碰撞检测
-        """
-        orn = p.getQuaternionFromEuler([0, math.pi, 0])
-        lower = [lim[0] for lim in self.joint_limits]
-        upper = [lim[1] for lim in self.joint_limits]
-        ranges = [u - l for l, u in self.joint_limits]
-        rest = [0.0, 0.3, 0.0, -1.2, 0.0, 1.0, 0.0]
-
-        # 1. 逆运动学求解与关节物理限位校验
-        ik_joints = p.calculateInverseKinematics(
-            self.robot_id, self.ee_link_index, target_pos, orn,
-            lowerLimits=lower, upperLimits=upper, jointRanges=ranges, restPoses=rest,
-            maxNumIterations=100, residualThreshold=1e-4
+    def execute_move(self, target_xyz: list, enable_sim_guard: bool = True, steps: int = 240) -> dict:
+        down_orn = p.getQuaternionFromEuler([math.pi, 0, 0])
+        ll = [p.getJointInfo(self.robot_id, j)[8] for j in range(7)]
+        ul = [p.getJointInfo(self.robot_id, j)[9] for j in range(7)]
+        jr = [ul[j] - ll[j] for j in range(7)]
+        rp = [0.0, 0.3, 0.0, -1.2, 0.0, 1.0, 0.0]
+        target_joints = p.calculateInverseKinematics(
+            self.robot_id, 6, target_xyz, down_orn,
+            lowerLimits=ll, upperLimits=ul, jointRanges=jr, restPoses=rp,
+            maxNumIterations=200, residualThreshold=1e-5
         )
-        for idx in range(self.num_joints):
-            if not (lower[idx] - 1e-2 <= ik_joints[idx] <= upper[idx] + 1e-2):
+
+        for j in range(7):
+            if ll[j] < ul[j] and not (ll[j] - 0.02 <= target_joints[j] <= ul[j] + 0.02):
                 return {
-                    "feasible": False,
-                    "error_type": "joint_limit_exceeded",
-                    "reason": f"关节 J{idx} 求解角度 {ik_joints[idx]:.2f} rad 超出物理限位 [{lower[idx]:.2f}, {upper[idx]:.2f}]"
+                    "status": "rejected",
+                    "reason": f"关节 {j} 超出物理限位，目标点超出机械臂可达工作空间。请将坐标限制在安全工作空间 X∈[0.35, 0.62], Y∈[-0.32, 0.32], Z∈[0.02, 0.34] 内，且越障时先原地垂直抬升 Z 轴再水平移动。",
+                    "current_ee_pos": self.get_ee_pos(),
                 }
 
-        # 2. 保存当前物理世界状态快照，沿直线插值推演轨迹碰撞
-        state_id = p.saveState()
-        start_pos = np.array(self.get_ee_pos())
-        end_pos = np.array(target_pos)
-        waypoints = [start_pos + alpha * (end_pos - start_pos) for alpha in [0.2, 0.4, 0.6, 0.8, 1.0]]
-
-        collision_info = None
-        fk_error = 0.0
-        min_clearance_seen = 999.0
-
-        try:
-            for step_idx, wp in enumerate(waypoints):
-                wp_joints = p.calculateInverseKinematics(self.robot_id, self.ee_link_index, wp.tolist(), orn)
-                for j in range(self.num_joints):
-                    p.resetJointState(self.robot_id, j, wp_joints[j])
-
-                ee_now = p.getLinkState(self.robot_id, self.ee_link_index)[4]
-                if self.attached_obj is not None:
-                    p.resetBasePositionAndOrientation(self.attached_obj, [ee_now[0], ee_now[1], ee_now[2] - 0.04], [0, 0, 0, 1])
-
-                if step_idx == len(waypoints) - 1:
-                    fk_error = float(np.linalg.norm(np.array(ee_now) - end_pos))
-
-                p.performCollisionDetection()
-                for obs_name in self.obstacles:
-                    obs_id = self.objects[obs_name]
-                    # 检测机械臂本体与障碍物的最近网格距离
-                    pts_arm = p.getClosestPoints(bodyA=self.robot_id, bodyB=obs_id, distance=0.10)
-                    for pt in pts_arm:
-                        if pt[3] < 6:
-                            continue
-                        dist = pt[8]
-                        min_clearance_seen = min(min_clearance_seen, dist)
-                        if dist < safety_margin:
-                            obs_pos, _ = p.getBasePositionAndOrientation(obs_id)
-                            collision_info = (obs_name, [round(x, 3) for x in obs_pos], round(dist, 4))
-                            break
-                    # 若夹爪正抓持物体，同步检测被抓持物与障碍物的网格碰撞
-                    if collision_info is None and self.attached_obj is not None:
-                        pts_obj = p.getClosestPoints(bodyA=self.attached_obj, bodyB=obs_id, distance=0.10)
-                        for pt in pts_obj:
-                            dist = pt[8]
-                            min_clearance_seen = min(min_clearance_seen, dist)
-                            if dist < safety_margin:
-                                obs_pos, _ = p.getBasePositionAndOrientation(obs_id)
-                                collision_info = (f"抓持物与{obs_name}", [round(x, 3) for x in obs_pos], round(dist, 4))
-                                break
-                if collision_info:
-                    break
-        finally:
+        if enable_sim_guard:
+            state_id = p.saveState()
+            start_joints = [p.getJointState(self.robot_id, j)[0] for j in range(7)]
+            for s in range(1, steps + 1, 5):
+                alpha = s / steps
+                interp = [start_joints[j] + alpha * (target_joints[j] - start_joints[j]) for j in range(7)]
+                for j in range(7):
+                    p.resetJointState(self.robot_id, j, interp[j])
+                if self.grasped:
+                    ee = self.get_ee_pos()
+                    p.resetBasePositionAndOrientation(self.cube_id, [ee[0], ee[1], ee[2] - 0.04], [0, 0, 0, 1])
+                safe, advice = self._diagnose_3d_clearance()
+                if not safe:
+                    p.restoreState(state_id)
+                    p.removeState(state_id)
+                    self.episode_stats["collisions_prevented"] += 1
+                    return {
+                        "status": "collision_intercepted",
+                        "reason": advice,
+                        "current_ee_pos": self.get_ee_pos(),
+                    }
             p.restoreState(state_id)
             p.removeState(state_id)
 
-        if fk_error > 0.035:
-            return {
-                "feasible": False,
-                "error_type": "ik_unreachable",
-                "reason": f"目标点 {target_pos} 超出机械臂有效工作空间（正运动学位置误差 {fk_error:.3f}m > 0.035m）"
-            }
+        start_joints = [p.getJointState(self.robot_id, j)[0] for j in range(7)]
+        for s in range(1, steps + 1):
+            if self.dynamic_intruder and not self.intruder_spawned and s == steps // 2 and self.grasped:
+                ee_now = self.get_ee_pos()
+                intruder_pos = [
+                    round((ee_now[0] + target_xyz[0]) / 2.0, 3),
+                    round((ee_now[1] + target_xyz[1]) / 2.0, 3),
+                    round(ee_now[2], 3),
+                ]
+                self._add_box("dynamic_intruder", intruder_pos, [0.03, 0.03, 0.04], [0.95, 0.1, 0.1, 0.95])
+                self.intruder_spawned = True
+                self.episode_stats["estops_triggered"] += 1
+                self._capture_frame()
+                return {
+                    "status": "emergency_stop_preempted",
+                    "reason": f"移动至 50% 进度时突发动态障碍物闯入坐标 {intruder_pos}，已触发底层急停！请基于当前悬停坐标重新规划避让路径。",
+                    "current_ee_pos": ee_now,
+                }
 
-        if collision_info:
-            obs_name, obs_pos, dist = collision_info
-            return {
-                "feasible": False,
-                "error_type": "mesh_collision_risk",
-                "reason": (
-                    f"物理引擎网格碰撞预警：轨迹将与 {obs_name}（中心位置 {obs_pos}）发生干涉，"
-                    f"最小安全余量仅 {dist}m（低于安全阈值 {safety_margin}m）。"
-                    f"请先规划中间航点抬升至安全越障高度 z >= 0.26m，水平越过障碍物后再下降。"
-                )
-            }
+            alpha = s / steps
+            interp = [start_joints[j] + alpha * (target_joints[j] - start_joints[j]) for j in range(7)]
+            for j in range(7):
+                p.setJointMotorControl2(self.robot_id, j, p.POSITION_CONTROL, targetPosition=interp[j], force=500, positionGain=0.15)
+            p.stepSimulation()
+            if s % 24 == 0:
+                self._capture_frame()
 
+        for _ in range(30):
+            p.stepSimulation()
+        return {"status": "executed", "current_ee_pos": self.get_ee_pos()}
+
+    def execute_grasp(self) -> dict:
+        if self.grasped:
+            return {"status": "already_grasped"}
+        ee = self.get_ee_pos()
+        cube_pos, _ = p.getBasePositionAndOrientation(self.cube_id)
+        dist = math.dist(ee, cube_pos)
+        if dist > 0.065:
+            return {
+                "status": "grasp_failed",
+                "reason": f"末端距离物块中心 {round(dist*100, 1)}cm（需 <6.5cm）。若受远距感知噪声影响，请先移动到观测坐标上方校准近景视觉伺服后再抓取。",
+                "ee_pos": ee,
+            }
+        self.constraint_id = p.createConstraint(
+            self.robot_id, 6, self.cube_id, -1, p.JOINT_FIXED, [0, 0, 0], [0, 0, -0.04], [0, 0, 0]
+        )
+        self.grasped = True
+        self._capture_frame()
+        return {"status": "grasped", "ee_pos": ee}
+
+    def execute_release(self) -> dict:
+        if not self.grasped:
+            return {"status": "not_grasped"}
+        p.removeConstraint(self.constraint_id)
+        self.constraint_id = None
+        self.grasped = False
+        for _ in range(100):
+            p.stepSimulation()
+        self._capture_frame()
+        success = self._check_success()
         return {
-            "feasible": True,
-            "min_obstacle_clearance_m": round(min_clearance_seen, 4) if min_clearance_seen < 900 else "safe(>0.1m)",
-            "message": "逆运动学与网格级碰撞推演通过，轨迹安全"
+            "status": "released",
+            "task_completed": success,
+            "cube_final_pos": [round(float(v), 4) for v in p.getBasePositionAndOrientation(self.cube_id)[0]],
         }
 
-    def capture_frame(self):
-        view_matrix = p.computeViewMatrixFromYawPitchRoll(
-            cameraTargetPosition=[0.48, 0.0, 0.1], distance=1.15, yaw=50, pitch=-32, roll=0, upAxisIndex=2
-        )
-        proj_matrix = p.computeProjectionMatrixFOV(fov=60, aspect=640 / 480, nearVal=0.1, farVal=3.0)
-        _, _, rgb, _, _ = p.getCameraImage(640, 480, view_matrix, proj_matrix, renderer=p.ER_TINY_RENDERER)
-        self.frames.append(np.reshape(rgb, (480, 640, 4))[:, :, :3].astype(np.uint8))
 
-    def move_smooth(self, target_pos: List[float], steps: int = 120):
-        orn = p.getQuaternionFromEuler([0, math.pi, 0])
-        joint_poses = p.calculateInverseKinematics(self.robot_id, self.ee_link_index, target_pos, orn)
-        for step in range(steps):
-            for i in range(self.num_joints):
-                p.setJointMotorControl2(self.robot_id, i, p.POSITION_CONTROL, targetPosition=joint_poses[i], force=250)
-            p.stepSimulation()
-            if self.attached_obj is not None:
-                ee_pos = self.get_ee_pos()
-                p.resetBasePositionAndOrientation(self.attached_obj, [ee_pos[0], ee_pos[1], ee_pos[2] - 0.04], [0, 0, 0, 1])
-            if step % 10 == 0:
-                self.capture_frame()
+SIM = EmbodiedSimEnv()
 
 
-sim = PhysicsSimEngine()
+class ResetInput(BaseModel):
+    seed: int = Field(42, description="随机场景种子")
+    difficulty: str = Field("medium", description="场景拓扑难度: easy / medium / hard / overhang")
+    enable_noise: bool = Field(True, description="是否开启传感器高斯观测噪声")
+    dynamic_intruder: bool = Field(False, description="是否开启移动中途动态障碍物急停")
+    record: bool = Field(False, description="是否录制仿真帧")
 
 
-# ==========================================
-# 标准 MCP Tools 注册暴露
-# ==========================================
+class MoveInput(BaseModel):
+    x: float = Field(..., description="目标末端 X 坐标 (m)")
+    y: float = Field(..., description="目标末端 Y 坐标 (m)")
+    z: float = Field(..., description="目标末端 Z 坐标 (m)")
+    enable_sim_guard: bool = Field(True, description="是否开启仿真在环物理推演校验")
+
+
 @mcp.tool()
-def reset_simulation_scene(seed: int = 42, difficulty: str = "medium") -> str:
-    """重置物理仿真环境并按随机种子生成新的桌面障碍物布局（仅供评测框架初始化使用）"""
-    res = sim.reset_scene(seed=seed, difficulty=difficulty)
-    return json.dumps(res, ensure_ascii=False)
+def reset_environment(params: ResetInput) -> str:
+    """重置桌面抓取仿真环境并返回初始传感器观测状态"""
+    obs = SIM.reset(
+        seed=params.seed,
+        difficulty=params.difficulty,
+        enable_noise=params.enable_noise,
+        dynamic_intruder=params.dynamic_intruder,
+        record=params.record,
+    )
+    return json.dumps(obs, ensure_ascii=False)
 
 
 @mcp.tool()
 def get_scene_state() -> str:
-    """感知环境：获取机械臂末端当前三维坐标，以及工作台上所有目标物体与障碍物的精确坐标与半尺寸"""
-    objs = {}
-    for name, body_id in sim.objects.items():
-        pos, _ = p.getBasePositionAndOrientation(body_id)
-        aabb_min, aabb_max = p.getAABB(body_id)
-        size = [round(aabb_max[i] - aabb_min[i], 3) for i in range(3)]
-        objs[name] = {
-            "position": [round(float(x), 3) for x in pos],
-            "bounding_box_size": size,
-            "is_obstacle": name in sim.obstacles
-        }
-    return json.dumps({
-        "status": "success",
-        "ee_position": sim.get_ee_pos(),
-        "attached_object": sim.attached_name,
-        "objects": objs
-    }, ensure_ascii=False)
+    """获取机械臂末端及周围环境的最新传感器观测状态（接近目标时自动切换近景高精度视觉伺服）"""
+    return json.dumps(SIM.get_observation(), ensure_ascii=False)
 
 
 @mcp.tool()
-def check_physical_feasibility(target_x: float, target_y: float, target_z: float) -> str:
-    """仿真在环校验（Sim-in-the-Loop）：在真实移动前预演轨迹，基于逆运动学限位与网格级最近点距离检测障碍物碰撞"""
-    res = sim.validate_trajectory_physics([target_x, target_y, target_z])
+def move_to(params: MoveInput) -> str:
+    """控制机械臂末端平滑移动至指定三维坐标，开启物理护栏时会在执行前进行虚拟轨迹碰撞校验"""
+    res = SIM.execute_move([params.x, params.y, params.z], enable_sim_guard=params.enable_sim_guard)
     return json.dumps(res, ensure_ascii=False)
 
 
 @mcp.tool()
-def move_to(target_x: float, target_y: float, target_z: float, enforce_safety_guard: bool = True) -> str:
-    """控制机械臂末端平滑移动到指定三维坐标 (target_x, target_y, target_z)"""
-    if enforce_safety_guard:
-        check = sim.validate_trajectory_physics([target_x, target_y, target_z])
-        if not check["feasible"]:
-            return json.dumps({"status": "blocked_by_physics_guard", "reason": check["reason"]}, ensure_ascii=False)
-    sim.move_smooth([target_x, target_y, target_z])
-    return json.dumps({"status": "success", "current_ee_pos": sim.get_ee_pos()}, ensure_ascii=False)
-
-
-@mcp.tool()
-def grasp_object(object_name: str) -> str:
-    """闭合夹爪抓取指定目标物体（要求末端执行器距离物体中心 <= 0.10m）"""
-    if object_name not in sim.objects or object_name in sim.obstacles:
-        return json.dumps({"status": "error", "message": f"非法或不可抓取目标: {object_name}"}, ensure_ascii=False)
-    obj_id = sim.objects[object_name]
-    obj_pos, _ = p.getBasePositionAndOrientation(obj_id)
-    ee_pos = sim.get_ee_pos()
-    dist = math.dist(ee_pos, obj_pos)
-    if dist > 0.10:
-        return json.dumps({"status": "error", "message": f"抓取距离过远（当前 {dist:.3f}m > 0.10m），请先下降至物体正上方"}, ensure_ascii=False)
-    sim.attached_obj = obj_id
-    sim.attached_name = object_name
-    sim.capture_frame()
-    return json.dumps({"status": "success", "message": f"已成功抓取 {object_name}"}, ensure_ascii=False)
+def grasp_object() -> str:
+    """闭合末端夹爪抓取目标物块"""
+    return json.dumps(SIM.execute_grasp(), ensure_ascii=False)
 
 
 @mcp.tool()
 def release_object() -> str:
-    """张开夹爪释放当前物体，并校验是否成功落入绿色托盘目标区域"""
-    if sim.attached_obj is None:
-        return json.dumps({"status": "error", "message": "夹爪当前未持握任何物体"}, ensure_ascii=False)
-    released_id = sim.attached_obj
-    sim.attached_obj = None
-    sim.attached_name = None
-    for _ in range(20):
-        p.stepSimulation()
-    sim.capture_frame()
-
-    obj_pos, _ = p.getBasePositionAndOrientation(released_id)
-    tray_pos, _ = p.getBasePositionAndOrientation(sim.objects["green_tray"])
-    xy_err = math.hypot(obj_pos[0] - tray_pos[0], obj_pos[1] - tray_pos[1])
-    task_solved = xy_err <= 0.09
-    return json.dumps({
-        "status": "success",
-        "task_solved": task_solved,
-        "xy_error_to_tray_m": round(xy_err, 3),
-        "message": "物体已精准落入绿色托盘，任务达成！" if task_solved else f"物体已释放，但偏离托盘中心 {xy_err:.3f}m"
-    }, ensure_ascii=False)
-
-
-@mcp.tool()
-def export_episode_gif(filepath: str = "/root/autodl-tmp/embodied_planner/mcp_embodied_demo.gif") -> str:
-    """导出当前仿真回合的可视化 GIF 动图"""
-    if sim.frames:
-        imageio.mimsave(filepath, sim.frames, fps=10)
-    return json.dumps({"status": "saved", "filepath": filepath, "frame_count": len(sim.frames)}, ensure_ascii=False)
+    """张开末端夹爪释放目标物块并判定任务是否成功"""
+    return json.dumps(SIM.execute_release(), ensure_ascii=False)
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run()

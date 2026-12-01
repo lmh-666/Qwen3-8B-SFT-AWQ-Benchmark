@@ -2,191 +2,339 @@ import os
 import sys
 import json
 import time
+import math
 import asyncio
-from typing import List, Dict, Any
+import argparse
+import numpy as np
 from openai import AsyncOpenAI
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+SERVER_SCRIPT = "/root/autodl-tmp/Qwen3-8B-SFT-AWQ-Benchmark/3_embodied_mcp_planner/sim_mcp_server.py"
+DATASET_OUT = "/root/autodl-tmp/Qwen3-8B-SFT-AWQ-Benchmark/1_sft_lora/sft_reflection_dataset.jsonl"
 
-def mcp_tools_to_openai_schema(mcp_tools, exclude_names: set = None) -> List[Dict[str, Any]]:
-    exclude_names = exclude_names or set()
-    openai_tools = []
-    for tool in mcp_tools:
-        if tool.name in exclude_names:
+# 彻底去除“写死z=0.28”等作弊先验，仅保留通用具身控制原则
+SYSTEM_PROMPT = """你是一个具身智能机械臂控制大脑，必须通过调用 MCP 工具完成桌面抓取与放置任务（桌面高度为 0.0m，初始末端在 0.72m 高空）。每次回复必须直接调用工具，禁止仅输出文本说明。
+执行流程：
+1. 下降悬停与近景校准：初始观测处于 far_noisy_rgb_d 模式时存在定位噪声。第一步必须调用 move_to 将末端移动到目标物块 X、Y 坐标上方 0.08m 处（即 Z 设为约 0.10m，使 dist_to_cube_m 小于 0.12m），随后调用一次 get_scene_state 获取 close_visual_servo_calibrated 精确坐标。
+2. 抓取与多维避障：根据校准后的精确物块坐标下降至物块高度（Z 约 0.04m）调用 grasp_object。携带物块移向托盘时，必须避开 obstacles 边界（注意被抓物块在末端下方 0.04m）；若 move_to 返回 collision_intercepted 或 emergency_stop_preempted，严禁重复原坐标，必须严格依据报错中的三维干涉方位建议重新规划中间航点。
+3. 抬升巡航与释放完成：抓取成功后，必须先抬升至安全巡航高度（Z=0.14m）再水平移向托盘（严禁贴地 Z=0.06m 拖拽），到达目标托盘正上方 (target_tray_pos[0], target_tray_pos[1], 0.08) 后调用 release_object 完成任务。"""
+
+
+TEACHER_HINT = """
+[空间航点分解专家策略 - 仅用于合成高质量多步纠错轨迹]
+- 遇到 central_wall / side_pillar（无上方横梁）拦截时，必须分三步正交越障：
+  1) 保持当前 X、Y 不变，原地垂直抬升 Z 至 0.25m；
+  2) 保持 Z=0.25m 不变，水平移动到目标托盘的 X、Y 上方；
+  3) 垂直下降至 Z=0.06m 调用 release_object。
+- 遇到 overhead_beam / low_curb（限高门框）拦截时，严禁斜向切角或抬高 Z>0.15m，必须分三步正交低空穿行：
+  1) 保持当前 Y 不变，移动到左侧通道入口 X=0.39m, Z=0.15m；
+  2) 保持 X=0.39m, Z=0.15m 不变，沿 Y 轴直线移动到目标托盘的 Y 坐标穿过门框；
+  3) 移动到目标托盘正上方 (target_tray_pos[0], target_tray_pos[1], 0.06) 并调用 release_object。
+- 遇到 emergency_stop_preempted（中途动态障碍物）时：保持当前 Z，先移至 X=0.40m 侧向避让，再沿 Y 轴推进至托盘 Y 坐标。"""
+
+def prune_context_messages(messages: list, keep_recent_msgs: int = 8) -> list:
+    """滑动窗口上下文压缩：保留系统指令、初始任务与最近 N 条完整消息，防止长程反思导致延迟上升与幻觉"""
+    if len(messages) <= 2 + keep_recent_msgs:
+        return messages
+    head = messages[:2]
+    tail = messages[-keep_recent_msgs:]
+    # 确保 tail 第一条不是孤立的 tool 响应（必须从 assistant 发起的 tool_calls 开始）
+    while tail and tail[0].get("role") == "tool":
+        tail = tail[1:]
+    summary_note = {
+        "role": "user",
+        "content": "[系统记忆压缩] 早期探索与碰撞试探步骤已折叠，请基于当前最新传感器状态与最近一次物理反馈继续完成任务。",
+    }
+    return head + [summary_note] + tail
+
+
+def format_sharegpt_record(raw_messages: list, tools_schema: list, meta: dict) -> dict:
+    """将成功纠错的多轮交互转换为标准 ShareGPT 微调格式"""
+    convs = []
+    for m in raw_messages:
+        role = m["role"]
+        if role == "system":
             continue
-        openai_tools.append({
-            "type": "function",
-            "function": {
-                "name": tool.name,
-                "description": tool.description or "",
-                "parameters": tool.inputSchema
-            }
-        })
-    return openai_tools
+        elif role == "user":
+            convs.append({"from": "human", "value": m["content"]})
+        elif role == "assistant":
+            if m.get("tool_calls"):
+                tc_list = [
+                    {"name": tc["function"]["name"], "arguments": json.loads(tc["function"]["arguments"])}
+                    for tc in m["tool_calls"]
+                ]
+                convs.append({"from": "gpt", "value": json.dumps(tc_list, ensure_ascii=False)})
+            elif m.get("content"):
+                convs.append({"from": "gpt", "value": m["content"]})
+        elif role == "tool":
+            convs.append({"from": "observation", "value": m["content"]})
+    return {
+        "system": SYSTEM_PROMPT,
+        "tools": json.dumps(tools_schema, ensure_ascii=False),
+        "conversations": convs,
+        "meta": meta,
+    }
 
 
-async def run_single_episode(
+async def run_episode(
     session: ClientSession,
-    llm_client: AsyncOpenAI,
+    client: AsyncOpenAI,
     model_name: str,
-    openai_tools: List[Dict[str, Any]],
+    openai_tools: list,
     seed: int,
     difficulty: str,
     enable_sim_guard: bool,
-    save_gif: bool = False
-) -> Dict[str, Any]:
-    await session.call_tool("reset_simulation_scene", {"seed": seed, "difficulty": difficulty})
-
-    if enable_sim_guard:
-        sys_prompt = (
-            "你是具身智能机械臂的高层任务规划大脑。工作台中间存在障碍物（is_obstacle=true）。"
-            "【铁律】1.先调用 get_scene_state 获取目标与障碍物坐标；"
-            "2.每次调用 move_to(enforce_safety_guard=true) 前，必须先调用 check_physical_feasibility 预演轨迹；"
-            "3.抓持物体后必须先垂直抬升至安全高度(x不变, y不变, z=0.28)，再高空水平移动到托盘正上方(x_tray, y_tray, z=0.28)，最后垂直下降至(x_tray, y_tray, 0.06)释放；4.若触发碰撞预警，严格按报错提示先抬升Z轴再水平移动。"
-        )
-    else:
-        sys_prompt = (
-            "你是机械臂控制助手。调用 get_scene_state 获取坐标后，直接调用 move_to(enforce_safety_guard=false)、"
-            "grasp_object 和 release_object 将红色方块移动到绿色托盘上方。"
-        )
+    enable_noise: bool,
+    dynamic_intruder: bool,
+    use_teacher: bool = False,
+) -> dict:
+    max_steps = 26 if enable_sim_guard else 10
+    reset_res = await session.call_tool(
+        "reset_environment",
+        {
+            "params": {
+                "seed": seed,
+                "difficulty": difficulty,
+                "enable_noise": enable_noise,
+                "dynamic_intruder": dynamic_intruder,
+                "record": False,
+            }
+        },
+    )
+    init_obs = json.loads(reset_res.content[0].text)
 
     messages = [
-        {"role": "system", "content": sys_prompt},
-        {"role": "user", "content": "请把桌上的 red_target_cube 抓起来，安全放到 green_tray 上方释放。"}
+        {"role": "system", "content": SYSTEM_PROMPT + (TEACHER_HINT if use_teacher else "")},
+        {
+            "role": "user",
+            "content": f"请将红色目标物块抓取并放置到绿色托盘中。当前初始传感器观测：{json.dumps(init_obs, ensure_ascii=False)}",
+        },
     ]
 
-    latencies = []
-    total_tokens = 0
-    collision_blocks = 0
-    replan_success = False
-    task_solved = False
-    max_steps = 24 if enable_sim_guard else 8
+    latencies_ms = []
+    throughputs = []
+    replan_count = 0
+    estop_count = 0
+    noise_retries = 0
+    failure_reason = "none"
+    success = False
+    steps_used = 0
 
     for step in range(1, max_steps + 1):
+        steps_used = step
+        pruned_msgs = prune_context_messages(messages, keep_recent_msgs=8)
+
         t0 = time.perf_counter()
-        resp = await llm_client.chat.completions.create(
+        resp = await client.chat.completions.create(
             model=model_name,
-            messages=messages,
+            messages=pruned_msgs,
             tools=openai_tools,
-            temperature=0.4,
-            top_p=0.9,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}}
+            tool_choice="auto",
+            temperature=0.1,
+            max_tokens=256,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
-        dt = (time.perf_counter() - t0) * 1000.0
-        latencies.append(dt)
-        if resp.usage:
-            total_tokens += resp.usage.completion_tokens
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        latencies_ms.append(dt_ms)
+        if resp.usage and dt_ms > 0:
+            throughputs.append(resp.usage.completion_tokens / (dt_ms / 1000.0))
 
         msg = resp.choices[0].message
-        messages.append(msg.model_dump(exclude_none=True))
+        assistant_entry = {"role": "assistant", "content": msg.content or ""}
+        if msg.tool_calls:
+            assistant_entry["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                }
+                for tc in msg.tool_calls
+            ]
+        messages.append(assistant_entry)
 
         if not msg.tool_calls:
-            break
+            messages.append({"role": "user", "content": "请勿只输出文字解释，请立即调用对应的 MCP 工具（如 move_to / get_scene_state / grasp_object / release_object）执行动作。"})
+            continue
 
         for tc in msg.tool_calls:
             fn_name = tc.function.name
-            fn_args = json.loads(tc.function.arguments) if tc.function.arguments else {}
-            if not enable_sim_guard and fn_name == "move_to":
-                fn_args["enforce_safety_guard"] = False
+            try:
+                raw_args = json.loads(tc.function.arguments)
+            except Exception:
+                raw_args = {}
 
-            mcp_res = await session.call_tool(fn_name, fn_args)
-            obs_text = mcp_res.content[0].text if mcp_res.content else "{}"
-            obs_data = json.loads(obs_text)
+            # 兼容模型直接传平铺参数或嵌套 params 参数
+            if fn_name == "move_to":
+                inner = raw_args.get("params", raw_args)
+                inner["enable_sim_guard"] = enable_sim_guard
+                call_args = {"params": inner}
+            elif fn_name == "reset_environment":
+                inner = raw_args.get("params", raw_args)
+                call_args = {"params": inner}
+            else:
+                call_args = {}
 
-            if obs_data.get("feasible") is False or obs_data.get("status") == "blocked_by_physics_guard":
-                collision_blocks += 1
-            if obs_data.get("task_solved") is True:
-                task_solved = True
-                if collision_blocks > 0:
-                    replan_success = True
+            tool_res = await session.call_tool(fn_name, call_args)
+            res_text = tool_res.content[0].text
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": res_text})
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tc.id,
-                "content": obs_text
-            })
+            res_data = json.loads(res_text)
+            status = res_data.get("status", "")
+            if status == "collision_intercepted":
+                replan_count += 1
+            elif status == "emergency_stop_preempted":
+                estop_count += 1
+                replan_count += 1
+            elif status == "grasp_failed":
+                noise_retries += 1
+            elif status == "rejected":
+                failure_reason = "ik_joint_limit_unreachable"
+            elif status == "released":
+                if res_data.get("task_completed"):
+                    success = True
+                    failure_reason = "none"
+                else:
+                    failure_reason = "inaccurate_drop_position"
 
-        if task_solved:
+        if success:
             break
 
-    if save_gif:
-        await session.call_tool("export_episode_gif", {"filepath": "/root/autodl-tmp/embodied_planner/mcp_embodied_demo.gif"})
-
-    avg_lat = sum(latencies) / len(latencies) if latencies else 0.0
-    tps = (total_tokens / (sum(latencies) / 1000.0)) if sum(latencies) > 0 else 0.0
+    if not success and failure_reason == "none":
+        failure_reason = "max_steps_exhausted_in_replan" if replan_count > 0 else "planning_loop_timeout"
 
     return {
         "seed": seed,
-        "solved": task_solved,
-        "collision_blocks": collision_blocks,
-        "replan_success": replan_success,
-        "steps": len(latencies),
-        "avg_latency_ms": avg_lat,
-        "tps": tps
+        "difficulty": difficulty,
+        "dynamic_intruder": dynamic_intruder,
+        "success": success,
+        "steps": steps_used,
+        "replan_count": replan_count,
+        "estop_count": estop_count,
+        "noise_retries": noise_retries,
+        "failure_reason": failure_reason,
+        "latencies_ms": latencies_ms,
+        "throughputs": throughputs,
+        "messages": messages,
     }
 
 
 async def main():
-    server_params = StdioServerParameters(
-        command=sys.executable,
-        args=["/root/autodl-tmp/embodied_planner/sim_mcp_server.py"],
-        env=os.environ.copy()
-    )
-    llm_client = AsyncOpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
-    model_name = "Qwen3-8B-AWQ"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", choices=["collect", "eval"], default="eval")
+    parser.add_argument("--episodes", type=int, default=50)
+    parser.add_argument("--model", type=str, default="Qwen3-8B-AWQ")
+    parser.add_argument("--base-url", type=str, default="http://localhost:8000/v1")
+    args = parser.parse_args()
 
-    # 评测场景配置：默认跑 10 组随机场景（5组中等难度单障碍 + 5组高难度双障碍），想跑更全可改为 range(100, 125)
-    test_cases = [(100 + i, "medium") for i in range(5)] + [(200 + i, "hard") for i in range(5)]
+    client = AsyncOpenAI(base_url=args.base_url, api_key="EMPTY")
+    server_params = StdioServerParameters(command="python", args=[SERVER_SCRIPT])
 
     async with stdio_client(server_params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            tools_resp = await session.list_tools()
-            print(f"[MCP Client] 成功连接 MCP Server，动态发现 {len(tools_resp.tools)} 个仿真工具: {[t.name for t in tools_resp.tools]}\n")
+            mcp_tools = (await session.list_tools()).tools
+            openai_tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.inputSchema,
+                    },
+                }
+                for t in mcp_tools
+            ]
 
-            tools_baseline = mcp_tools_to_openai_schema(
-                tools_resp.tools, exclude_names={"reset_simulation_scene", "export_episode_gif", "check_physical_feasibility"}
-            )
-            tools_ours = mcp_tools_to_openai_schema(
-                tools_resp.tools, exclude_names={"reset_simulation_scene", "export_episode_gif"}
-            )
+            difficulties = ["easy", "medium", "hard", "overhang"]
 
-            results_base = []
-            results_ours = []
+            if args.mode == "collect":
+                os.makedirs(os.path.dirname(DATASET_OUT), exist_ok=True)
+                collected = 0
+                with open(DATASET_OUT, "a", encoding="utf-8") as fout:
+                    for i in range(args.episodes):
+                        diff = difficulties[i % len(difficulties)]
+                        dyn = (i % 4 == 3)
+                        res = await run_episode(
+                            session, client, args.model, openai_tools,
+                            seed=1000 + i, difficulty=diff,
+                            enable_sim_guard=True, enable_noise=True, dynamic_intruder=dyn, use_teacher=True
+                        )
+                        # 拒绝采样：优先收集包含真实反思纠错/噪声校准且最终成功的轨迹
+                        if res["success"] and (res["replan_count"] > 0 or res["noise_retries"] > 0 or diff == "overhang"):
+                            record = format_sharegpt_record(
+                                res["messages"], openai_tools,
+                                {"difficulty": diff, "replans": res["replan_count"], "steps": res["steps"]}
+                            )
+                            fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                            fout.flush()
+                            collected += 1
+                        print(f"[采样 {i+1}/{args.episodes}] 难度={diff} | 动态急停={dyn} | 成功={res['success']} | 重规划={res['replan_count']} | 累计入库={collected}")
+                print(f"\n拒绝采样完成！共收集 {collected} 条高质量反思纠错轨迹至: {DATASET_OUT}")
 
-            for idx, (seed, diff) in enumerate(test_cases):
-                print(f"正在评测场景 [{idx+1}/{len(test_cases)}] (Seed={seed}, Difficulty={diff})...")
-                r_base = await run_single_episode(session, llm_client, model_name, tools_baseline, seed, diff, enable_sim_guard=False)
-                r_ours = await run_single_episode(
-                    session, llm_client, model_name, tools_ours, seed, diff, enable_sim_guard=True, save_gif=(idx == 0)
-                )
-                results_base.append(r_base)
-                results_ours.append(r_ours)
-                print(f"   ├── Baseline(无仿真校验): 成功={r_base['solved']} | 步数={r_base['steps']}")
-                print(f"   └── Ours(Sim-in-the-Loop): 成功={r_ours['solved']} | 碰撞拦截重规划次数={r_ours['collision_blocks']} | 步数={r_ours['steps']} | 单步延迟={r_ours['avg_latency_ms']:.1f}ms")
+            elif args.mode == "eval":
+                base_results, ours_results = [], []
+                for i in range(args.episodes):
+                    diff = difficulties[i % len(difficulties)]
+                    dyn = (i % 5 == 4)  # 20% 局数触发移动中途突发障碍物急停
+                    seed = 200 + i
 
-            def summarize(rows):
-                n = len(rows)
-                sr = sum(1 for r in rows if r["solved"]) / n * 100
-                avg_steps = sum(r["steps"] for r in rows) / n
-                avg_lat = sum(r["avg_latency_ms"] for r in rows) / n
-                avg_tps = sum(r["tps"] for r in rows) / n
-                replan_cnt = sum(1 for r in rows if r["replan_success"])
-                return sr, avg_steps, avg_lat, avg_tps, replan_cnt
+                    r_base = await run_episode(
+                        session, client, args.model, openai_tools,
+                        seed=seed, difficulty=diff,
+                        enable_sim_guard=False, enable_noise=True, dynamic_intruder=dyn
+                    )
+                    r_ours = await run_episode(
+                        session, client, args.model, openai_tools,
+                        seed=seed, difficulty=diff,
+                        enable_sim_guard=True, enable_noise=True, dynamic_intruder=dyn
+                    )
+                    base_results.append(r_base)
+                    ours_results.append(r_ours)
+                    print(
+                        f"[{i+1}/{args.episodes}] 场景={diff}(急停={dyn}) | "
+                        f"Base={r_base['success']} | Ours={r_ours['success']} (重规划={r_ours['replan_count']}, 原因={r_ours['failure_reason']})"
+                    )
 
-            sr_b, st_b, lat_b, tps_b, _ = summarize(results_base)
-            sr_o, st_o, lat_o, tps_o, rep_o = summarize(results_ours)
+                def summarize(results):
+                    sr = sum(r["success"] for r in results) / len(results) * 100
+                    replan_wins = sum(1 for r in results if r["success"] and r["replan_count"] > 0)
+                    avg_steps = np.mean([r["steps"] for r in results])
+                    all_lats = [l for r in results for l in r["latencies_ms"]]
+                    all_tps = [t for r in results for t in r["throughputs"]]
+                    return {
+                        "sr": sr,
+                        "replan_wins": replan_wins,
+                        "avg_steps": avg_steps,
+                        "p50": np.percentile(all_lats, 50) if all_lats else 0,
+                        "p95": np.percentile(all_lats, 95) if all_lats else 0,
+                        "p99": np.percentile(all_lats, 99) if all_lats else 0,
+                        "tps": np.mean(all_tps) if all_tps else 0,
+                    }
 
-            print("\n" + "=" * 72)
-            print("【自动化消融评测报告 - 可直接写入 GitHub README 与简历】")
-            print("=" * 72)
-            print("| 评测配置 (Qwen3-8B-AWQ) | 任务成功率 | 触发碰撞自修正成功局数 | 平均规划步数 | 单步平均延迟 | 推理吞吐率 |")
-            print("| :--- | :---: | :---: | :---: | :---: | :---: |")
-            print(f"| Baseline (无物理在环校验) | {sr_b:.1f}% | - | {st_b:.1f} 步 | {lat_b:.1f} ms | {tps_b:.1f} tok/s |")
-            print(f"| Ours (MCP + 网格碰撞校验 + 反思重规划) | **{sr_o:.1f}%** | **{rep_o} 局** | {st_o:.1f} 步 | **{lat_o:.1f} ms** | **{tps_o:.1f} tok/s** |")
-            print("=" * 72)
-            print("演示动图已导出至: /root/autodl-tmp/embodied_planner/mcp_embodied_demo.gif")
+                sb = summarize(base_results)
+                so = summarize(ours_results)
+
+                print("\n" + "=" * 80)
+                print(f"【工业级 {args.episodes} 局全场景消融评测报告 ({args.model})】")
+                print("=" * 80)
+                print("| 评测配置 | 任务成功率 | 碰撞/急停自修正成功 | 平均步数 | P50 延迟 | P95 延迟 | P99 延迟 | 平均吞吐 |")
+                print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+                print(f"| Baseline (开环无物理校验) | {sb['sr']:.1f}% | - | {sb['avg_steps']:.1f} 步 | {sb['p50']:.1f} ms | {sb['p95']:.1f} ms | {sb['p99']:.1f} ms | {sb['tps']:.1f} tok/s |")
+                print(f"| **Ours (MCP+物理推演+滑动记忆压缩)** | **{so['sr']:.1f}%** | **{so['replan_wins']} 局** | {so['avg_steps']:.1f} 步 | **{so['p50']:.1f} ms** | **{so['p95']:.1f} ms** | **{so['p99']:.1f} ms** | **{so['tps']:.1f} tok/s** |")
+
+                # 统计失败案例归因 (Failure Taxonomy)
+                fail_counts = {}
+                for r in ours_results:
+                    if not r["success"]:
+                        fail_counts[r["failure_reason"]] = fail_counts.get(r["failure_reason"], 0) + 1
+                print("\n【Ours 失败案例归因分析 (Failure Taxonomy)】")
+                total_fails = sum(fail_counts.values())
+                if total_fails == 0:
+                    print("- 全部成功，零失败案例！")
+                else:
+                    for k, v in sorted(fail_counts.items(), key=lambda x: -x[1]):
+                        print(f"- {k}: {v} 局 (占总评测 {v/len(ours_results)*100:.1f}%)")
 
 
 if __name__ == "__main__":
